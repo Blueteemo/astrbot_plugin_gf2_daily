@@ -40,7 +40,7 @@
     "default": true
   },
   "log_exchanged_items": {
-    "description": "输出已兑换商品的兑换日志",
+    "description": "显示已达兑换上限的商品（本次新兑换始终显示）",
     "type": "bool",
     "default": false
   }

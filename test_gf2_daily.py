@@ -184,5 +184,56 @@ class GF2Tests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.args[-1] for c in self.p._exchange_item.await_args_list], [1, 1])
         self.p._get_task_list.assert_awaited_once()
 
+
+    async def test_busy_account_rejects_duplicates_and_unlocks_on_cancel(self):
+        entered = asyncio.Event()
+        hold = asyncio.Event()
+
+        async def wait_for_task_list(*args):
+            entered.set()
+            await hold.wait()
+            return {}
+
+        self.p._get_task_list.side_effect = wait_for_task_list
+        reply = FakeResponse(200, {"Code": 30010})
+        first = asyncio.create_task(self.command("/gf2", reply))
+        await asyncio.wait_for(entered.wait(), 2)
+        try:
+            duplicate, session = await self.command("/gf2", reply)
+            manual, manual_session = await self.command("/gf2 兑换 1", reply)
+            self.assertEqual(duplicate, ["该账号已有少前 2 任务正在运行"])
+            self.assertEqual(manual, duplicate)
+            self.assertFalse(session.calls or manual_session.calls)
+            self.p._login.assert_awaited_once()
+        finally:
+            first.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await first
+        out, _ = await self.command("/gf2 签到", reply)
+        self.assertEqual(out, ["今日已签到"])
+
+    async def test_exchange_error_preserves_json_reason_without_success(self):
+        for status, data, expected in (
+            (409, {"Code": 30001, "Message": "今日兑换次数已用完"}, "今日兑换次数已用完"),
+            (400, {"message": "参数错误"}, "参数错误"),
+            (503, {"Code": 0, "Message": "兑换成功"}, "请求失败"),
+        ):
+            with self.subTest(status=status, data=data):
+                result = await plugin.GF2DailyPlugin._exchange_item(self.p, FakeSession(FakeResponse(status, data)), "fake", 1)
+                self.assertEqual(result, (False, expected))
+
+    async def test_exchange_non_json_http_error_falls_back(self):
+        response = FakeResponse(502, None, "text/plain")
+        response.json.side_effect = aiohttp.ContentTypeError(None, (), message="not JSON")
+        self.assertEqual(await plugin.GF2DailyPlugin._exchange_item(self.p, FakeSession(response), "fake", 1),
+                         (False, "请求失败"))
+
+    async def test_signin_http_error_cannot_use_repeat_code(self):
+        response = FakeResponse(409, {"Code": 30010, "Message": "今日已签到"})
+        out, _ = await self.command("/gf2", response)
+        self.assertEqual(out, ["签到失败：签到接口暂时不可用"])
+        response.json.assert_not_awaited()
+        self.assert_stopped()
+
 if __name__ == "__main__":
     unittest.main()

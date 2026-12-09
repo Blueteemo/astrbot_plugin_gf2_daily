@@ -18,6 +18,7 @@ BASE_API = "https://gf2-bbs-api.exiliumgf.com"
 ENCRYPTION_KEY = "a86a86^oH$04r6A1"
 SIGNIN_ALREADY_CODE = 30010
 SIGNIN_ALREADY_TEXT = "今日已签到"
+_ACTIVE_ACCOUNT_RUNS: set[str] = set()
 COMMON_HEADERS = {
     "Accept": "application/json",
     "User-Agent": "Mozilla/5.0",
@@ -47,6 +48,8 @@ class GF2DailyPlugin(Star):
         url: str,
         headers: dict = None,
         data: dict = None,
+        *,
+        exchange_error_detail: bool = False,
     ) -> Optional[dict]:
         try:
             timeout = aiohttp.ClientTimeout(total=15)
@@ -57,6 +60,13 @@ class GF2DailyPlugin(Star):
             async with request as resp:
                 if not 200 <= resp.status < 300:
                     logger.error(f"GF2 API 请求失败: HTTP {resp.status} ({resp.content_type})")
+                    if not exchange_error_detail:
+                        return None
+                    failure = await resp.json()
+                    if isinstance(failure, dict) and failure.get("Code") != 0:
+                        reason = failure.get("Message") or failure.get("message")
+                        if isinstance(reason, str) and reason.strip():
+                            return {"Message": " ".join(reason.split())[:160]}
                     return None
                 payload = await resp.json()
                 if not isinstance(payload, dict):
@@ -162,11 +172,14 @@ class GF2DailyPlugin(Star):
             "Authorization": token,
             "Content-Type": "application/json",
         }
-        data = await self._request(session, "POST", url, headers, {"exchange_id": exchange_id})
-        if data and data.get("Code") == 0:
+        data = await self._request(
+            session, "POST", url, headers, {"exchange_id": exchange_id},
+            exchange_error_detail=True,
+        )
+        if data and type(data.get("Code")) is int and data["Code"] == 0:
             return True, "兑换成功"
-        msg = data.get("Message", "未知错误") if data else "请求失败"
-        return False, msg
+        msg = data.get("Message") if data else None
+        return False, msg if isinstance(msg, str) and msg.strip() else "请求失败"
 
     async def _get_user_info(self, session: aiohttp.ClientSession, token: str) -> Optional[dict]:
         url = f"{BASE_API}/community/member/info"
@@ -186,6 +199,32 @@ class GF2DailyPlugin(Star):
     @filter.command("gf2")
     async def gf2(self, event: AstrMessageEvent):
         """少前2社区每日任务 用法: /gf2 - 执行完整每日任务 /gf2 签到 - 仅签到 /gf2 状态 - 查看积分/等级 /gf2 兑换 - 查看商品列表 /gf2 兑换 <ID> - 手动兑换指定商品 /gf2 调试 - 查看原始API数据"""
+        args = event.message_str.strip().split()
+        sub_cmd = args[1] if len(args) > 1 else "每日"
+        read_only = sub_cmd in {"状态", "调试"} or (
+            sub_cmd == "兑换" and (len(args) < 3 or not args[2].isdigit())
+        )
+        account_key = str(self.config.get("account") or "").strip()
+        guard = bool(account_key) and not read_only
+        # No await between the check and insertion: simultaneous messages in
+        # this AstrBot process can't both claim the same account.
+        if guard and account_key in _ACTIVE_ACCOUNT_RUNS:
+            yield event.plain_result("该账号已有少前 2 任务正在运行")
+            return
+        if guard:
+            _ACTIVE_ACCOUNT_RUNS.add(account_key)
+        results = self._run_gf2(event)
+        try:
+            async for result in results:
+                yield result
+        finally:
+            try:
+                await results.aclose()
+            finally:
+                if guard:
+                    _ACTIVE_ACCOUNT_RUNS.discard(account_key)
+
+    async def _run_gf2(self, event: AstrMessageEvent):
         account = self.config.get("account", "")
         password = self.config.get("password", "")
         if not account or not password:
