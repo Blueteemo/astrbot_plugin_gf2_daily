@@ -16,6 +16,8 @@ from astrbot.api import logger, AstrBotConfig
 
 BASE_API = "https://gf2-bbs-api.exiliumgf.com"
 ENCRYPTION_KEY = "a86a86^oH$04r6A1"
+SIGNIN_ALREADY_CODE = 30010
+SIGNIN_ALREADY_TEXT = "今日已签到"
 COMMON_HEADERS = {
     "Accept": "application/json",
     "User-Agent": "Mozilla/5.0",
@@ -49,13 +51,20 @@ class GF2DailyPlugin(Star):
         try:
             timeout = aiohttp.ClientTimeout(total=15)
             if method == "GET":
-                async with session.get(url, headers=headers, timeout=timeout) as resp:
-                    return await resp.json()
+                request = session.get(url, headers=headers, timeout=timeout)
             else:
-                async with session.post(url, headers=headers, json=data, timeout=timeout) as resp:
-                    return await resp.json()
-        except Exception as e:
-            logger.error(f"GF2 API 请求失败: {e}")
+                request = session.post(url, headers=headers, json=data, timeout=timeout)
+            async with request as resp:
+                if not 200 <= resp.status < 300:
+                    logger.error(f"GF2 API 请求失败: HTTP {resp.status} ({resp.content_type})")
+                    return None
+                payload = await resp.json()
+                if not isinstance(payload, dict):
+                    logger.error("GF2 API 响应无效: JSON 必须为对象")
+                    return None
+                return payload
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+            logger.error(f"GF2 API 请求失败: {type(exc).__name__}")
             return None
 
     async def _login(self, session: aiohttp.ClientSession, account: str, password: str) -> Optional[str]:
@@ -74,14 +83,24 @@ class GF2DailyPlugin(Star):
         return None
 
     async def _sign_in(self, session: aiohttp.ClientSession, token: str) -> Tuple[bool, str, dict]:
-        url = f"{BASE_API}/community/task/sign_in"
-        headers = {**COMMON_HEADERS, "Authorization": token}
-        data = await self._request(session, "POST", url, headers)
-        if data and data.get("Code") == 0:
-            sign_data = data.get("data", {})
-            return True, "签到成功", sign_data
-        msg = data.get("Message", "未知错误") if data else "请求失败"
-        return False, msg, {}
+        url = f"{BASE_API}/community/task/common_sign_in"
+        headers = {
+            **COMMON_HEADERS,
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Content-Type": "application/json",
+            "Authorization": token,
+            "Referer": "https://gf2-bbs.exiliumgf.com/",
+        }
+        data = await self._request(session, "POST", url, headers, {})
+        if not data or type(data.get("Code")) is not int:
+            return False, "签到接口暂时不可用", {}
+        # Observed from the new endpoint on a repeat sign-in.
+        if data["Code"] == SIGNIN_ALREADY_CODE:
+            return True, SIGNIN_ALREADY_TEXT, {}
+        if data["Code"] != 0:
+            return False, "未能确认本次签到结果", {}
+        sign_data = data.get("data")
+        return True, "签到成功", sign_data if isinstance(sign_data, dict) else {}
 
     async def _get_task_list(self, session: aiohttp.ClientSession, token: str) -> Optional[dict]:
         url = f"{BASE_API}/community/task/get_current_task_list"
@@ -186,9 +205,10 @@ class GF2DailyPlugin(Star):
                 return
 
             if sub_cmd == "签到":
-                ok, msg, _ = await self._sign_in(session, token)
-                status = "成功" if ok else "失败"
-                yield event.plain_result(f"签到{status}: {msg}")
+                signed, msg, _ = await self._sign_in(session, token)
+                yield event.plain_result(
+                    f"签到失败：{msg}" if not signed else msg
+                )
                 return
 
             if sub_cmd == "状态":
@@ -269,6 +289,11 @@ class GF2DailyPlugin(Star):
                     return
 
             # ===== 每日任务 =====
+            signed, msg, sign_data = await self._sign_in(session, token)
+            if not signed:
+                yield event.plain_result(f"签到失败：{msg}")
+                return
+
             messages = []           # 任务日志（浏览/点赞/分享/签到）
             exchange_logs = []     # 兑换日志（独立控制）
             insufficient_points = False  # 标记是否遇到积分不足
@@ -416,11 +441,9 @@ class GF2DailyPlugin(Star):
             for item in day_items:
                 await process_exchange(item)
 
-            # 4. 签到
-            user_info = await self._get_user_info(session, token)
-            ok, msg, sign_data = await self._sign_in(session, token)
+            user_info = await self._get_user_info(session, token) or {}
 
-            # 5. 汇总输出
+            # 4. 汇总输出
             # exchange_logs 中有三类消息：
             #   - "已达『xxx』兑换上限"    → 已兑换/已达上限（无需尝试）
             #   - "兑换失败『xxx』：原因"  → 兑换操作失败
@@ -431,34 +454,25 @@ class GF2DailyPlugin(Star):
 
             all_messages = []
 
-            if ok and sign_data:
-                # ===== 首次签到成功 =====
-                get_item_name = sign_data.get("get_item_name", "奖励")
-                get_item_count = sign_data.get("get_item_count", 0)
-                all_messages.append(
-                    f"{user_info.get('game_nick_name', '用户')}(UID:{user_info.get('game_uid', '?')})"
-                    f"签到成功，获得{get_item_name}×{get_item_count}"
-                )
-                # 任务日志（浏览/点赞/分享/签到奖励）
-                all_messages.extend(messages)
-                # 积分不足
-                if insufficient_points:
-                    all_messages.append("积分不足，停止兑换，保留积分")
-                # 已兑换商品：OFF时不输出，ON时输出
-                if log_exchanged:
-                    all_messages.extend(already_exhausted)
-                # 新兑换成功和失败总是输出（失败需告知用户）
-                all_messages.extend(new_exchanged)
-                all_messages.extend(failed_logs)
-            else:
-                # ===== 重复签到 =====
-                all_messages.append("今天已经签到过了✨")
-                # 已兑换商品：OFF时不输出，ON时输出
-                if log_exchanged:
-                    all_messages.extend(already_exhausted)
-                # 重复签到时积分不足/兑换失败不输出（会通过已达上限体现）
-                if log_exchanged:
-                    all_messages.extend(new_exchanged)
-                    all_messages.extend(failed_logs)
+            headline = (
+                f"{user_info.get('game_nick_name', '用户')}(UID:{user_info.get('game_uid', '?')})"
+                f"{msg}"
+            )
+            item_name = sign_data.get("get_item_name")
+            item_count = sign_data.get("get_item_count")
+            if isinstance(item_name, str) and item_name.strip() and type(item_count) is int and item_count > 0:
+                headline += f"，获得{item_name.strip()}×{item_count}"
+            all_messages.append(headline)
+            # 任务日志（浏览/点赞/分享/签到奖励）
+            all_messages.extend(messages)
+            # 积分不足
+            if insufficient_points:
+                all_messages.append("积分不足，停止兑换，保留积分")
+            # 已兑换商品：OFF时不输出，ON时输出
+            if log_exchanged:
+                all_messages.extend(already_exhausted)
+            # 新兑换成功和失败总是输出（失败需告知用户）
+            all_messages.extend(new_exchanged)
+            all_messages.extend(failed_logs)
 
             yield event.plain_result("\n".join(all_messages))
